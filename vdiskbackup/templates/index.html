@@ -87,15 +87,20 @@
         <button id="btn-retry" class="ghost" disabled>重跑上次失败/中止</button>
       </div>
       <p class="hint muted">
-        开始即冻结增量：只导出「上次成功备份开跑 → 本次开跑」之间写过的块，正文取本次开跑时的值；
-        导出期间的新写入照常入库，留给下次。
+        点击开始后先进入「准备中」：在一个事务里冻结增量（正文取冻结瞬间的最新值，并在页面标出实际冻结时刻）、
+        再启动导出线程；准备期间可继续写块、下载上一份成功包，重复点开始会立即提示忙。
+        若导出线程起不来，本轮会结束并记录原因，冻结块重新置脏；资源恢复后无需重启即可再开一轮，基准仍是上一份成功备份。
+        冻结时刻之后的写入一律留给下一轮。
       </p>
 
       <div class="progress">
         <div class="bar"><span id="bar-fill"></span></div>
         <div class="progress-meta">
           <strong id="progress-text">0 / 0</strong>
-          <span id="progress-sub" class="muted">尚未开始</span>
+          <span class="progress-right">
+            <span id="freeze-time" class="muted">冻结时刻 —</span>
+            <span id="progress-sub" class="muted">尚未开始</span>
+          </span>
         </div>
       </div>
 
@@ -144,12 +149,12 @@
       <table>
         <thead>
           <tr>
-            <th>#</th><th>基准</th><th>状态</th><th>块数</th>
+            <th>#</th><th>基准</th><th>状态</th><th>冻结时刻</th><th>块数</th>
             <th>导出耗时</th><th>写盘耗时</th><th>留存峰值</th><th>RSS 峰值</th><th>说明</th>
           </tr>
         </thead>
         <tbody id="history-body">
-          <tr><td colspan="9" class="muted">暂无记录</td></tr>
+          <tr><td colspan="10" class="muted">暂无记录</td></tr>
         </tbody>
       </table>
     </section>

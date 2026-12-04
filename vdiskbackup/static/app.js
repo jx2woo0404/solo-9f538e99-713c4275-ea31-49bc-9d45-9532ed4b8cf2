@@ -33,6 +33,7 @@
     barFill: $("bar-fill"),
     progressText: $("progress-text"),
     progressSub: $("progress-sub"),
+    freezeTime: $("freeze-time"),
     mExport: $("m-export"),
     mDiskwrite: $("m-diskwrite"),
     mPaused: $("m-paused"),
@@ -233,12 +234,23 @@
   // ------------------------------------------------------------ backup view
   const PHASE_LABELS = {
     idle: ["空闲", "badge-idle"],
+    starting: ["准备中", "badge-starting"],
     running: ["导出中", "badge-running"],
     paused: ["已暂停", "badge-paused"],
     aborting: ["中止中", "badge-running"],
     success: ["成功", "badge-success"],
     aborted: ["已中止", "badge-aborted"],
     failed: ["失败", "badge-failed"],
+  };
+
+  const PHASE_TEXT = {
+    starting: "正在准备导出线程：冻结增量、启动线程；期间可继续写块、下载旧包",
+    running: "导出进行中；导出期间的写入留给下一轮",
+    paused: "已暂停；可继续或中止",
+    aborting: "正在中止，冻结块将重新置脏，旧包保留",
+    success: "备份成功，增量包已生成并发布；冻结时刻之后的写入留给下一轮",
+    aborted: "已中止：旧包仍可下载；可重跑并沿用原基准",
+    failed: "本轮已结束（原因见错误信息）；旧包保留，可直接再开一轮，基准仍是上一份成功备份",
   };
 
   async function refreshStatus() {
@@ -258,8 +270,17 @@
     const pct = total > 0 ? Math.min(100, (done / total) * 100) : 0;
     ui.barFill.style.width = `${pct}%`;
     ui.progressText.textContent = `${done} / ${total} 块`;
-    ui.progressSub.textContent =
-      s.current_block == null ? s.message : `当前块 ${s.current_block} · ${s.message}`;
+    const freeze = s.frozen_at || s.started_at;
+    ui.freezeTime.textContent = freeze
+      ? `实际冻结时刻 ${fmtTime(freeze)}`
+      : "冻结时刻 —";
+    if (s.phase === "starting") {
+      ui.progressSub.textContent = PHASE_TEXT.starting;
+    } else if (s.current_block == null) {
+      ui.progressSub.textContent = s.message || "";
+    } else {
+      ui.progressSub.textContent = `当前块 ${s.current_block} · ${s.message}`;
+    }
 
     ui.mExport.textContent = fmtMs(s.export_ms);
     ui.mDiskwrite.textContent = fmtMs(s.disk_write_ms);
@@ -273,31 +294,43 @@
     ui.mRssSub.textContent = `起始 ${fmtBytes(s.rss_start_bytes)} · 含内存占用`;
     ui.mBlocks.textContent = `${s.exported_blocks ?? 0} / ${s.total_blocks ?? 0}`;
 
-    const busy = s.busy;
+    // "starting" is preparation: single-flight is occupied (start disabled,
+    // duplicate clicks get a busy 409), but the export controls only make
+    // sense once the worker is actually running.
+    const busy = s.busy || s.phase === "starting";
+    const preparing = s.phase === "starting";
     ui.btnStart.disabled = busy;
-    ui.btnPause.disabled = !busy || s.paused || s.phase === "aborting";
-    ui.btnDelay.disabled = !busy || s.phase === "aborting";
-    ui.btnResume.disabled = !busy || !s.paused;
-    ui.btnAbort.disabled = !busy || s.phase === "aborting";
+    ui.btnPause.disabled = !busy || preparing || s.paused || s.phase === "aborting";
+    ui.btnDelay.disabled = !busy || preparing || s.phase === "aborting";
+    ui.btnResume.disabled = !busy || preparing || !s.paused;
+    ui.btnAbort.disabled = !busy || preparing || s.phase === "aborting";
     ui.btnRetry.disabled = busy || !canRetry(data);
     ui.delay.disabled = false;
 
     if (s.error) statusMsg(`错误：${s.error}`, "error");
-    else if (s.phase === "success") statusMsg("备份成功，增量包已生成并发布。", "ok");
-    else if (s.phase === "aborted") statusMsg("已中止：旧包仍可下载；可重跑并用原基准。", "info");
+    else if (s.phase === "success") statusMsg(PHASE_TEXT.success, "ok");
+    else if (s.phase === "failed") statusMsg(PHASE_TEXT.failed, "error");
+    else if (s.phase === "aborted") statusMsg(PHASE_TEXT.aborted, "info");
+    else if (PHASE_TEXT[s.phase]) statusMsg(PHASE_TEXT[s.phase], "info");
     else statusMsg(`状态：${s.phase} · ${s.message || ""}`, "info");
 
     renderDownload(data.download, s);
     renderHistory(data.history || []);
 
-    // Keep polling while a worker is live.
-    const shouldPoll = s.busy || s.phase === "aborting";
-    if (shouldPoll && !state.pollTimer) {
-      state.pollTimer = setInterval(() => refreshStatus().catch(() => {}), 400);
-    } else if (!shouldPoll && state.pollTimer) {
+    // Keep polling while a round is being prepared or a worker is live.
+    const shouldPoll = busy || s.phase === "aborting";
+    if (shouldPoll) {
+      ensurePolling();
+    } else if (state.pollTimer) {
       clearInterval(state.pollTimer);
       state.pollTimer = null;
       refreshDisk().catch(() => {});
+    }
+  }
+
+  function ensurePolling() {
+    if (!state.pollTimer) {
+      state.pollTimer = setInterval(() => refreshStatus().catch(() => {}), 400);
     }
   }
 
@@ -325,7 +358,7 @@
 
   function renderHistory(rows) {
     if (!rows.length) {
-      ui.historyBody.innerHTML = `<tr><td colspan="9" class="muted">暂无记录</td></tr>`;
+      ui.historyBody.innerHTML = `<tr><td colspan="10" class="muted">暂无记录</td></tr>`;
       return;
     }
     ui.historyBody.innerHTML = rows.map((h) => {
@@ -335,6 +368,7 @@
         <td class="mono">#${h.id}</td>
         <td class="mono">${base}</td>
         <td>${h.status}</td>
+        <td class="mono" title="本轮冻结增量的实际时刻（started_at）">${fmtTime(h.started_at)}</td>
         <td class="num">${h.exported_blocks}</td>
         <td class="mono">${fmtMs(h.export_ms)}</td>
         <td class="mono">${fmtMs(h.disk_write_ms)}</td>
@@ -353,13 +387,24 @@
 
   async function doStart(retry) {
     let delay = Number(ui.delay.value) || 0;
+    // Immediate local busy feedback; renderStatus() reconciles the real state
+    // from /api/status (including the new "starting" preparation phase).
+    ui.btnStart.disabled = true;
+    ui.btnRetry.disabled = true;
+    ensurePolling();
     try {
-      await api("/api/backup/start", {
+      const body = await api("/api/backup/start", {
         method: "POST",
         body: JSON.stringify({ delay_ms: delay, retry }),
       });
-      statusMsg(retry ? "已重跑上次失败的备份（沿用原基准）。" : "备份已启动。", "ok");
+      if (body && body.state && body.state.phase === "failed") {
+        statusMsg(`启动失败，本轮已结束：${body.state.error || "未知原因"}`, "error");
+      } else {
+        statusMsg(retry ? "已重跑上次失败的备份（沿用原基准），正在准备…" : "备份已启动，正在准备导出线程…", "ok");
+      }
     } catch (err) {
+      // 409 covers "already starting or running" (double click) and a
+      // thread-launch failure that the server already finalised as failed.
       statusMsg(`无法启动：${err.message}`, "error");
     }
     await refreshStatus();

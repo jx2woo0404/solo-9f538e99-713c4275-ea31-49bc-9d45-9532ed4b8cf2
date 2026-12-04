@@ -2,6 +2,12 @@
 
 Lifecycle of an attempt:
 
+0. ``start`` publishes a ``starting`` phase (visible via ``/api/status``) and
+   raises the single-flight guard before doing any work.  The dirty delta is
+   then frozen by ``Store.start_backup`` and the worker thread is launched.
+   The manager lock is never held across the freeze transaction or thread
+   launch, so status polls, block writes and downloads stay responsive while
+   preparation is in progress.
 1. ``Store.start_backup`` freezes the dirty delta (bodies at the start instant)
    and records the baseline.
 2. This worker reads frozen bodies in small batches and streams a zip.
@@ -10,6 +16,12 @@ Lifecycle of an attempt:
    next attempt.
 4. On abort/failure the frozen bodies are re-marked dirty, the attempt keeps its
    baseline, and the previously successful zip is left untouched for download.
+5. If the worker thread itself cannot be launched (resource exhaustion,
+   ``RuntimeError: can't start new thread`` ...), ``start`` runs the same
+   failure bookkeeping synchronously: the attempt is marked ``failed`` with the
+   reason, the frozen blocks are requeued and the start guard is released.
+   The page reports the reason and a new round can start immediately without a
+   process restart; the baseline stays the last successful backup.
 
 Only one worker thread can exist at a time.  A row left ``running`` by a
 process crash is failed and requeued on startup.
@@ -77,6 +89,11 @@ class BackupManager:
         self.packages_dir.mkdir(parents=True, exist_ok=True)
         self._lock = threading.RLock()
         self._thread: threading.Thread | None = None
+        # True from the moment start() claims the single-flight slot until the
+        # worker actually enters _run (or launch failure terminates the round).
+        # Covers the window where the new thread object exists but is not yet
+        # alive, so duplicate starts are rejected as busy during preparation.
+        self._starting = False
         self._pause = threading.Event()
         self._abort = threading.Event()
         self.state = RunState()
@@ -103,7 +120,9 @@ class BackupManager:
 
     def busy(self) -> bool:
         with self._lock:
-            return self._thread is not None and self._thread.is_alive()
+            return self._starting or (
+                self._thread is not None and self._thread.is_alive()
+            )
 
     def _set(self, **kw: Any) -> None:
         with self._lock:
@@ -121,6 +140,7 @@ class BackupManager:
                 "backup_id": s.backup_id,
                 "phase": s.phase,
                 "busy": self.busy(),
+                "preparing": s.phase == "starting",
                 "retry_of": s.retry_of,
                 "total_blocks": s.total,
                 "exported_blocks": s.done,
@@ -128,6 +148,9 @@ class BackupManager:
                 "delay_ms": s.delay_ms,
                 "paused": self._pause.is_set(),
                 "started_at": s.started_at,
+                # Actual freeze instant of this round (backups.started_at,
+                # recorded inside the freeze transaction); the page marks it.
+                "frozen_at": s.started_at,
                 "retained_now": s.retained_now,
                 "peak_retained": s.peak_retained,
                 "peak_retained_bytes": s.peak_retained_bytes,
@@ -152,31 +175,123 @@ class BackupManager:
         if delay_ms < 0 or delay_ms > 60_000:
             raise ValueError("delay must be between 0 and 60000 ms")
         with self._lock:
-            if self.busy():
-                raise RuntimeError("a backup is already running")
-            retry_of = None
-            if retry:
-                attempt = self._newest_retryable()
-                retry_of = attempt["id"]
-            backup = self.store.start_backup(retry_of=retry_of)
+            if self._starting or (
+                self._thread is not None and self._thread.is_alive()
+            ):
+                raise RuntimeError("a backup is already starting or running")
+            retry_of = self._resolve_retry(retry)
             self._pause.clear()
             self._abort.clear()
+            # Claim the single-flight slot and publish the "preparing" phase
+            # before the freeze/thread setup.  _starting stays set until the
+            # worker enters _run or the launch-failure path terminates the
+            # round, so a second start is rejected with "busy" even in the
+            # gap before the new thread is alive.
+            self._starting = True
             self.state = RunState(
-                backup_id=backup["id"],
-                phase="running",
-                total=backup["exported_blocks"],
+                phase="starting",
                 delay_ms=int(delay_ms),
                 retry_of=retry_of,
-                started_at=time.time(),
-                rss_start_bytes=_peak_rss_bytes(),
-                peak_rss_bytes=_peak_rss_bytes(),
-                message="running",
+                started_at=None,
+                message="preparing export thread",
             )
-            t = threading.Thread(target=self._run, args=(backup["id"],), daemon=True,
-                                 name=f"backup-{backup['id']}")
-            self._thread = t
+
+        # The freeze transaction runs outside the manager lock: concurrent
+        # status polls, block writes and downloads must stay responsive while
+        # preparation is underway, and a slow/blocked thread launch must keep
+        # the "starting" phase observable.  The Store has its own lock.
+        try:
+            backup = self.store.start_backup(retry_of=retry_of)
+        except BaseException:
+            with self._lock:
+                self._starting = False
+                if self.state.backup_id is None and self.state.phase == "starting":
+                    self.state = RunState(message="idle")
+            raise
+
+        try:
+            with self._lock:
+                # started_at is the freeze instant recorded inside the
+                # start_backup transaction; the page marks this value.
+                self.state = RunState(
+                    backup_id=backup["id"],
+                    phase="starting",
+                    total=backup["exported_blocks"],
+                    delay_ms=int(delay_ms),
+                    retry_of=retry_of,
+                    started_at=backup["started_at"],
+                    rss_start_bytes=_peak_rss_bytes(),
+                    peak_rss_bytes=_peak_rss_bytes(),
+                    message="preparing export thread",
+                )
+                t = self._create_worker_thread(backup["id"])
+                self._thread = t
+            # Thread creation/start can block or raise under resource pressure
+            # (e.g. RuntimeError: can't start new thread).  Do not hold the
+            # manager lock across it so /api/status still reports "starting".
             t.start()
+        except Exception as exc:
+            self._fail_launch(backup, exc)
+            raise RuntimeError(
+                f"export thread failed to start: {type(exc).__name__}: {exc}"
+            ) from exc
         return self.status()
+
+    def _resolve_retry(self, retry: bool) -> int | None:
+        if not retry:
+            return None
+        return self._newest_retryable()["id"]
+
+    def _create_worker_thread(self, backup_id: int) -> threading.Thread:
+        """Seam for constructing the export worker (tests may replace it)."""
+        return threading.Thread(
+            target=self._run,
+            args=(backup_id,),
+            daemon=True,
+            name=f"backup-{backup_id}",
+        )
+
+    def _fail_launch(self, backup: dict[str, Any], exc: BaseException) -> None:
+        """End the round when the export thread could not be started.
+
+        The freeze already committed the attempt row and copied the dirty
+        bodies into ``backup_items``.  Run the same bookkeeping as the worker's
+        failure path: hand the frozen blocks back to the dirty set (so the
+        next round re-freezes their latest values), drop the snapshot rows and
+        mark the attempt ``failed`` with the reason.  The previous successful
+        package is never touched.  The manager guard is released so a new
+        round can start immediately after resources recover -- no restart.
+        """
+        backup_id = backup["id"]
+        reason = f"{type(exc).__name__}: {exc}"
+        msg = f"export thread failed to start: {reason}"
+        try:
+            self.store.requeue_backup_items(backup_id)
+            self.store.delete_backup_items(backup_id)
+            self.store.finalise_backup(
+                backup_id,
+                status=FAILED,
+                error=msg,
+                export_ms=0.0,
+                disk_write_ms=0.0,
+                peak_retained=0,
+                peak_retained_bytes=0,
+                peak_rss_bytes=0,
+                paused_total_ms=0.0,
+            )
+        except Exception as finalise_exc:  # noqa: BLE001 - keep the guard releasable
+            msg = (f"{msg}; failure bookkeeping also failed: "
+                   f"{type(finalise_exc).__name__}: {finalise_exc}")
+        with self._lock:
+            self._starting = False
+            self._thread = None
+            self.state.phase = "failed"
+            self.state.message = "export thread failed to start; round ended"
+            self.state.error = msg
+            self.state.finished = True
+            self.state.current_block = None
+            self.state.retained_now = 0
+            self.state.export_ms = 0.0
 
     def _newest_retryable(self) -> dict[str, Any]:
         hist = self.store.history(limit=2)
@@ -215,7 +330,7 @@ class BackupManager:
         self._abort.set()
         self._pause.clear()
         with self._lock:
-            if self.state.phase in ("running", "paused"):
+            if self.state.phase in ("starting", "running", "paused"):
                 self.state.phase = "aborting"
                 self.state.message = "aborting"
         return self.status()
@@ -256,8 +371,17 @@ class BackupManager:
         tmp_path: str | None = None
         t_start = time.perf_counter()
         try:
+            # Abort requested while the thread was still being prepared.
+            if self._abort.is_set():
+                raise _Aborted()
             total = self.store.backup_item_count(backup_id)
-            self._set(total=total, message="running")
+            with self._lock:
+                # The worker is live: preparation is over.  Release the
+                # startup guard and publish the running phase.
+                self._starting = False
+                self.state.phase = "running"
+                self.state.total = total
+                self.state.message = "running"
             # Retained old-block copies: every frozen snapshot body in the DB
             # plus the copies currently loaded into RAM for packaging.  The
             # peak is the maximum of that sum.
@@ -407,6 +531,7 @@ class BackupManager:
         finally:
             with self._lock:
                 self._thread = None
+                self._starting = False
 
     def _finalise_failure(self, backup_id: int, status: str, error: str,
                           t_start: float, *, requeue: bool) -> None:

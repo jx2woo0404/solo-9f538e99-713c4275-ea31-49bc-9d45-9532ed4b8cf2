@@ -26,6 +26,8 @@ VDISK_DB=./data/vdisk.db VDISK_PACKAGES=./data/packages python -m vdiskbackup
 - 导出期间写入照常提交，会再次置 dirty，留给下一次备份。
 - 成功：zip 先写临时文件、fsync、sha256、原子 rename，再记成功。
 - 中止/失败：冻结块重新置 dirty，可重跑；重跑新建备份号但**沿用原基准**（`retry=true` 只允许重跑最近一次中止/失败）。旧的成功包一直保留，可继续下载。
+- 启动生命周期：`POST /api/backup/start` 先把状态置为 `starting`（页面徽标「准备中」，`/api/status` 的 `state.phase="starting"`、`busy=true`、`preparing=true`、`frozen_at` 为冻结时刻），随后在一个 SQLite 事务里冻结增量，再创建并启动导出线程。准备期间重复点开始立即得到 409（`a backup is already starting or running`）；写块与 `GET /download` 不受影响。
+- 线程起不来（如 `RuntimeError: can't start new thread`）时，`start` 同步执行失败收尾：该轮在 `backups` 中记为 `failed` 并写入原因、冻结块重新置 dirty、删除快照行、释放单飞标志；接口返回 409 且 `/api/status` 与备份记录都能查到原因。资源恢复后**无需重启进程/容器**即可再开一轮；普通新轮次的基准始终是最近一份 `success` 备份（失败轮不改变基准）。
 - 「导出耗时」只计活跃导出（暂停时间另计），「写盘耗时」累计 zip 写入 + fsync/哈希/rename 实际耗时。
 - 「额外保管的旧块数峰值」= 冻结快照副本 + 导出时读入内存的批量副本的最大值（字节数 = 块数 × 4 KiB）；页面同时显示进程 RSS 峰值（含内存）。
 
