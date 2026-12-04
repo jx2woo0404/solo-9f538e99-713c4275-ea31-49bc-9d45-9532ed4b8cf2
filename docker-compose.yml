@@ -1,0 +1,27 @@
+services:
+  vdisk-backup:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: vdisk-backup:local
+    container_name: vdisk-backup
+    ports:
+      - "8080:8080"
+    environment:
+      VDISK_DB: /data/vdisk.db
+      VDISK_PACKAGES: /data/packages
+      VDISK_HOST: 0.0.0.0
+      VDISK_PORT: "8080"
+      VDISK_THREADS: "8"
+    volumes:
+      - vdisk-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/api/disk', timeout=3).read()"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+
+volumes:
+  vdisk-data:

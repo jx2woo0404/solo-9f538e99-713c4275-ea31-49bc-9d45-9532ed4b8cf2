@@ -1,0 +1,160 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>虚拟盘增量备份</title>
+  <link rel="stylesheet" href="{{ url_for('static', filename='style.css') }}">
+</head>
+<body>
+  <header>
+    <h1>虚拟盘 · 在线增量备份</h1>
+    <p class="sub">
+      {{ block_count }} 块 × {{ block_size // 1024 }} KiB（初始全零）· 单实例单备份
+    </p>
+  </header>
+
+  <main>
+    <section class="panel disk-panel">
+      <div class="panel-head">
+        <h2>虚拟盘</h2>
+        <label class="block-picker">
+          块号
+          <input id="block-id" type="number" min="0" max="{{ block_count - 1 }}" value="0">
+          <span class="muted">0 – {{ block_count - 1 }}</span>
+        </label>
+      </div>
+
+      <div class="block-read">
+        <div class="kv-grid">
+          <div><span class="k">状态</span><span id="block-state" class="v">—</span></div>
+          <div><span class="k">修订号</span><span id="block-rev" class="v">—</span></div>
+          <div><span class="k">非零字节</span><span id="block-nonzero" class="v">—</span></div>
+          <div><span class="k">最近写入</span><span id="block-updated" class="v">—</span></div>
+        </div>
+        <textarea id="block-body" spellcheck="false" rows="9"
+          placeholder="输入 'zero' 清零；或粘贴 4096 字节原文 / 8192 位十六进制 / base64。留空正文时可点“按十六进制写”…"></textarea>
+        <div class="row">
+          <label class="inline">
+            写入方式
+            <select id="write-mode">
+              <option value="text">逐行文本 / zero</option>
+              <option value="hex">十六进制（8192 字符）</option>
+              <option value="base64">base64（{{ block_size // 2 }} 字符）</option>
+              <option value="raw">按当前编辑内容生成完整块（文本填充 + 0）</option>
+            </select>
+          </label>
+          <button id="btn-read" class="ghost">读取该块</button>
+          <button id="btn-write">写入该块</button>
+          <button id="btn-fill-zero" class="ghost">清零</button>
+        </div>
+        <pre id="block-preview" class="preview">选择块号后可读取正文。</pre>
+      </div>
+
+      <div class="row">
+        <label class="inline">
+          随机写入块数
+          <input id="bulk-count" type="number" min="1" max="{{ block_count }}" value="6">
+        </label>
+        <button id="btn-bulk" class="ghost">随机写入若干块</button>
+        <button id="btn-refresh" class="ghost">刷新盘状态</button>
+      </div>
+      <div id="block-map" class="block-map" title="每格一块，颜色表示修订数与脏标记"></div>
+      <p class="legend muted">
+        <span class="sw sw-zero"></span>全零未写
+        <span class="sw sw-clean"></span>已写 · 已备份
+        <span class="sw sw-dirty"></span>已写 · 待下次备份（脏）
+        <span class="sw sw-hot"></span>多次改写
+      </p>
+    </section>
+
+    <section class="panel backup-panel">
+      <div class="panel-head">
+        <h2>备份</h2>
+        <span id="phase-badge" class="badge badge-idle">空闲</span>
+      </div>
+
+      <div class="row">
+        <label class="inline">
+          每块放慢
+          <input id="delay-ms" type="number" min="0" max="60000" step="10" value="40"> ms
+        </label>
+        <button id="btn-start">开始备份</button>
+        <button id="btn-delay" class="ghost" disabled>应用放慢值</button>
+        <button id="btn-pause" class="ghost" disabled>暂停</button>
+        <button id="btn-resume" class="ghost" disabled>继续</button>
+        <button id="btn-abort" class="danger" disabled>中止</button>
+        <button id="btn-retry" class="ghost" disabled>重跑上次失败/中止</button>
+      </div>
+      <p class="hint muted">
+        开始即冻结增量：只导出「上次成功备份开跑 → 本次开跑」之间写过的块，正文取本次开跑时的值；
+        导出期间的新写入照常入库，留给下次。
+      </p>
+
+      <div class="progress">
+        <div class="bar"><span id="bar-fill"></span></div>
+        <div class="progress-meta">
+          <strong id="progress-text">0 / 0</strong>
+          <span id="progress-sub" class="muted">尚未开始</span>
+        </div>
+      </div>
+
+      <div class="metrics">
+        <div class="metric">
+          <span class="metric-label">导出耗时</span>
+          <span id="m-export" class="metric-value">—</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">写盘耗时</span>
+          <span id="m-diskwrite" class="metric-value">—</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">渲染/暂停累计</span>
+          <span id="m-paused" class="metric-value">—</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">额外留存旧块峰值</span>
+          <span id="m-retained" class="metric-value">—</span>
+          <span id="m-retained-sub" class="metric-sub muted">快照 + 内存批量</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">进程 RSS 峰值</span>
+          <span id="m-rss" class="metric-value">—</span>
+          <span id="m-rss-sub" class="metric-sub muted">含内存占用</span>
+        </div>
+        <div class="metric">
+          <span class="metric-label">本次块数</span>
+          <span id="m-blocks" class="metric-value">—</span>
+        </div>
+      </div>
+
+      <div id="status-line" class="status-line">就绪。</div>
+
+      <div class="download-box">
+        <div>
+          <span class="metric-label">可下载包（成功后才有新包；中止/失败保留旧包）</span>
+          <div id="download-info" class="muted">暂无成功备份</div>
+        </div>
+        <a id="btn-download" class="button disabled" href="#" aria-disabled="true">下载增量包</a>
+      </div>
+    </section>
+
+    <section class="panel history-panel">
+      <div class="panel-head"><h2>备份记录</h2></div>
+      <table>
+        <thead>
+          <tr>
+            <th>#</th><th>基准</th><th>状态</th><th>块数</th>
+            <th>导出耗时</th><th>写盘耗时</th><th>留存峰值</th><th>RSS 峰值</th><th>说明</th>
+          </tr>
+        </thead>
+        <tbody id="history-body">
+          <tr><td colspan="9" class="muted">暂无记录</td></tr>
+        </tbody>
+      </table>
+    </section>
+  </main>
+
+  <script src="{{ url_for('static', filename='app.js') }}"></script>
+</body>
+</html>

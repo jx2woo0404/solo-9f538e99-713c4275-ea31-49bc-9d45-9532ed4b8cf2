@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+.venv/
+data/
+*.db
+*.db-wal
+*.db-shm
+packages/
+.pytest_cache/
+.idea/
+.vscode/
